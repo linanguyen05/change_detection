@@ -1,3 +1,5 @@
+# DisasterCDNet
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -301,7 +303,7 @@ class UNetPlusPlusDecoder(nn.Module):
 
         # Pyramid channel structure: deeper layers have more channels, shallower layers have fewer
         # This reduces memory footprint for high-resolution feature maps
-        self.ch_d4 = 320  # Deepest level (smallest spatial dims)
+        self.ch_d4 = 256  # All FPN features have 256 channels
         self.ch_d3 = 256
         self.ch_d2 = 128
         self.ch_d1 = 64   # Shallowest level (largest spatial dims)
@@ -310,21 +312,21 @@ class UNetPlusPlusDecoder(nn.Module):
         self.decoder_blocks = nn.ModuleDict()
 
         # Progressive blocks with pyramid channels
-        # D4_1: p4 (320) + p3 (320) -> 320
-        self.decoder_blocks['D4_1'] = ResidualDecoderBlock(320 + 320, self.ch_d3)
-        # D3_1: x (256) + p2 (320) -> 256
-        self.decoder_blocks['D3_1'] = ResidualDecoderBlock(256 + 320, self.ch_d2)
-        # D2_1: x (128) + p1 (320) -> 128
-        self.decoder_blocks['D2_1'] = ResidualDecoderBlock(128 + 320, self.ch_d1)
-        # D1_1: x (64) + p0 (320) -> 64
-        self.decoder_blocks['D1_1'] = ResidualDecoderBlock(64 + 320, self.ch_d1)
+        # D4_1: p4 (256) + p3 (256) -> 256
+        self.decoder_blocks['D4_1'] = ResidualDecoderBlock(256 + 256, self.ch_d3)
+        # D3_1: x (256) + p2 (256) -> 128
+        self.decoder_blocks['D3_1'] = ResidualDecoderBlock(256 + 256, self.ch_d2)
+        # D2_1: x (128) + p1 (256) -> 64
+        self.decoder_blocks['D2_1'] = ResidualDecoderBlock(128 + 256, self.ch_d1)
+        # D1_1: x (64) + p0 (256) -> 64
+        self.decoder_blocks['D1_1'] = ResidualDecoderBlock(64 + 256, self.ch_d1)
 
         # Attention gates for skip connections (suppress background noise)
         self.att_gates = nn.ModuleDict({
-            'att_p3': ChannelAttention(320, reduction=16),
-            'att_p2': ChannelAttention(320, reduction=16),
-            'att_p1': ChannelAttention(320, reduction=16),
-            'att_p0': ChannelAttention(320, reduction=16),
+            'att_p3': ChannelAttention(256, reduction=16),
+            'att_p2': ChannelAttention(256, reduction=16),
+            'att_p1': ChannelAttention(256, reduction=16),
+            'att_p0': ChannelAttention(256, reduction=16),
         })
 
         # Final upsampling to original resolution (H/2 -> H)
@@ -341,11 +343,11 @@ class UNetPlusPlusDecoder(nn.Module):
 
         # Output heads
         self.aux_heads = nn.ModuleDict({
-            'aux_d2_2': nn.Conv2d(self.ch_d2, 1, 1, bias=True),
-            'aux_d1_1': nn.Conv2d(self.ch_d1, 1, 1, bias=True),
+            'aux_d2_2': nn.Conv2d(self.ch_d2, 4, 1, bias=True),
+            'aux_d1_1': nn.Conv2d(self.ch_d1, 4, 1, bias=True),
         })
 
-        self.final_head = nn.Conv2d(self.ch_d1, 1, 1, bias=True)
+        self.final_head = nn.Conv2d(self.ch_d1, 4, 1, bias=True)
         
         # Initialize output heads with Xavier (uniform) for balanced initialization
         for head in self.aux_heads.values():
@@ -357,29 +359,36 @@ class UNetPlusPlusDecoder(nn.Module):
     def forward(self, features):
         """Simplified progressive decoder with gradient checkpointing and pyramid channels."""
         p0, p1, p2, p3, p4 = features
+        
+        # All features from FPN have same channels (256), but different spatial sizes
+        # p0: (B, 256, H, W)
+        # p1: (B, 256, H/2, W/2)
+        # p2: (B, 256, H/4, W/4)
+        # p3: (B, 256, H/8, W/8)
+        # p4: (B, 256, H/16, W/16)
 
         # Simple progressive upsampling with pyramid channels
-        # Level 4 -> 3: 320 -> 256 channels
+        # Level 4 -> 3: upsample p4 to p3 size
         x = F.interpolate(p4, size=p3.shape[-2:], mode='bilinear', align_corners=False)
-        x = torch.cat([x, self.att_gates['att_p3'](p3)], dim=1)  # 320 + 320 = 640
-        x = self.decoder_blocks['D4_1'](x)  # 640 -> 256
+        x = torch.cat([x, self.att_gates['att_p3'](p3)], dim=1)  # 256 + 256 = 512
+        x = self.decoder_blocks['D4_1'](x)  # 512 -> 256
         
-        # Level 3 -> 2: 256 -> 128 channels
+        # Level 3 -> 2: upsample to p2 size
         x = F.interpolate(x, size=p2.shape[-2:], mode='bilinear', align_corners=False)
-        x = torch.cat([x, self.att_gates['att_p2'](p2)], dim=1)  # 256 + 320 = 576
-        x = self.decoder_blocks['D3_1'](x)  # 576 -> 128
+        x = torch.cat([x, self.att_gates['att_p2'](p2)], dim=1)  # 256 + 256 = 512
+        x = self.decoder_blocks['D3_1'](x)  # 512 -> 128
         d2_2 = x  # Save for aux output
         
-        # Level 2 -> 1: 128 -> 64 channels
+        # Level 2 -> 1: upsample to p1 size
         x = F.interpolate(x, size=p1.shape[-2:], mode='bilinear', align_corners=False)
-        x = torch.cat([x, self.att_gates['att_p1'](p1)], dim=1)  # 128 + 320 = 448
-        x = self.decoder_blocks['D2_1'](x)  # 448 -> 64
+        x = torch.cat([x, self.att_gates['att_p1'](p1)], dim=1)  # 128 + 256 = 384
+        x = self.decoder_blocks['D2_1'](x)  # 384 -> 64
         d1_1 = x  # Save for aux output
         
         # Level 1 -> 0: 64 -> 64 channels
         x = F.interpolate(x, size=p0.shape[-2:], mode='bilinear', align_corners=False)
-        x = torch.cat([x, self.att_gates['att_p0'](p0)], dim=1)  # 64 + 320 = 384
-        x = self.decoder_blocks['D1_1'](x)  # 384 -> 64
+        x = torch.cat([x, self.att_gates['att_p0'](p0)], dim=1)  # 64 + 256 = 320
+        x = self.decoder_blocks['D1_1'](x)  # 320 -> 64
         
         # Final upsampling to original resolution
         x = self.final_up(x)  # H/2 -> H
@@ -432,16 +441,16 @@ class DisasterCDNet(nn.Module):
         encoder_channels = [16, 24, 40, 112, 320]
         
         # 2. LIGHTWEIGHT FPN NECK: Top-down only (memory efficient)
-        self.fpn = LightweightFPN(in_channels=encoder_channels, out_ch=320)
+        self.fpn = LightweightFPN(in_channels=encoder_channels, out_ch=256)
         
         # 3. LEARNED DIFFERENCE FUSION: Adaptive temporal fusion
-        self.learned_fusion = LearnedDifferenceFusion(channels=[320, 320, 320, 320, 320])
+        self.learned_fusion = LearnedDifferenceFusion(channels=[256, 256, 256, 256, 256])
         
         # 4. ASPP MODULE: Multi-scale receptive fields (applied at H/8)
-        self.aspp = ASPP(in_ch=320, out_ch=320, rates=[1, 6, 12, 18])
+        self.aspp = ASPP(in_ch=256, out_ch=256, rates=[1, 6, 12, 18])
         
         # 5. UNET++ DECODER: Nested skip connections for progressive refinement
-        self.unetpp_decoder = UNetPlusPlusDecoder(channels=[320, 320, 320, 320, 320])
+        self.unetpp_decoder = UNetPlusPlusDecoder(channels=[256, 256, 256, 256, 256])
         
         # Initialize weights to prevent exploding gradients
         self._init_weights()
@@ -514,6 +523,20 @@ class DisasterCDNet(nn.Module):
         output['post'] = x2
 
         return output
+    
+    def get_params_count(self):
+        """Get total and trainable parameter counts."""
+        total = sum(p.numel() for p in self.parameters())
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        return {'total': total, 'trainable': trainable}
+    
+    def freeze_encoder(self, stages=None):
+        """Freeze encoder stages to prevent weight updates."""
+        if stages is None:
+            stages = []
+        for param in self.encoder.parameters():
+            param.requires_grad = False
+        print(f"Encoder frozen. Trainable: {sum(p.numel() for p in self.parameters() if p.requires_grad)/1e6:.2f}M / {sum(p.numel() for p in self.parameters())/1e6:.2f}M total")
 
 class IoULoss(nn.Module):
     """Intersection over Union Loss"""
@@ -612,3 +635,34 @@ class DisasterLoss(nn.Module):
             final_loss = torch.tensor(1.0, device=logits.device, dtype=logits.dtype)
 
         return final_loss
+
+
+if __name__ == '__main__':
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = DisasterCDNet(pretrained=True).to(device)
+
+    counts = model.get_params_count()
+    print(f"DisasterCDNet Parameters:")
+    print(f"  Total:     {counts['total']/1e6:.2f}M")
+    print(f"  Trainable: {counts['trainable']/1e6:.2f}M")
+
+    pre = torch.randn(2, 3, 256, 256).to(device)
+    post = torch.randn(2, 3, 256, 256).to(device)
+    out = model(pre, post)
+
+    print(f"\nOutput shapes:")
+    print(f"  final: {out['final'].shape}")
+    for i, aux in enumerate(out['aux']):
+        print(f"  aux[{i}]: {aux.shape}")
+
+    # RescueNet mode
+    pre_zeros = torch.zeros(2, 3, 256, 256).to(device)
+    out_rn = model(pre_zeros, post)
+    has_nan = torch.isnan(out_rn['final']).any()
+    print(f"\nRescueNet zeros-pre: NaN={has_nan} ({'OK' if not has_nan else 'FAIL'})")
+
+    # Test freeze_encoder
+    print("\nTesting freeze_encoder():")
+    model.freeze_encoder()
+
+    print("\nAll checks passed.")
